@@ -14,8 +14,6 @@ import {
   PermissionFlagsBits,
   MessageFlags,
 } from "discord.js";
-import { join } from "node:path";
-import { use } from "react";
 
 // izin dasar guild utk info server
 const client = new Client({
