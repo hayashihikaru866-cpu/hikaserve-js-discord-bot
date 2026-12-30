@@ -32,6 +32,7 @@ let eventVoiceActive = false;
 const LADY_CONFIG = {
   CATEGORY_ID: process.env.LADY_CATEGORY_ID,
   LADY_ROLE_ID: process.env.LADY_ROLE_ID,
+  LADY_ROLE_REMOVE: process.env.LADY_ROLE_REMOVE_ID,
   VERIFIER_ROLE_ID: process.env.LADY_VERIFIER_ROLE_ID,
   LOG_CHANNEL_ID: process.env.LADY_LOG_CHANNEL_ID,
   MIN_ACCOUNT_DAYS: 0, // ubah ke 0 jika tidak ingin filter umur akun
@@ -335,6 +336,23 @@ async function handleLadyButton(interaction) {
           "Gagal memberi role. Pastikan posisi role bot di atas role Lady & izin **Manage Roles** aktif.",
         flags: MessageFlags.Ephemeral,
       });
+    }
+    if (
+      LADY_CONFIG.LADY_ROLE_REMOVE &&
+      targetMember.roles.cache.has(LADY_CONFIG.LADY_ROLE_REMOVE)
+    ) {
+      try {
+        await targetMember.roles.remove(LADY_CONFIG.LADY_ROLE_REMOVE);
+      } catch (error) {
+        console.error("Gagal menghapus role unverified:", err);
+        await interaction
+          .followUp({
+            content:
+              "Role Lady sudah berhasil ditambahkan, tapi role unverified gagal dihapus. Cek posisi role Bot atau hapus manual terlebih dahulu.",
+            ephemeral: true,
+          })
+          .catch(() => {});
+      }
     }
 
     await sendLadyAuditLog({
