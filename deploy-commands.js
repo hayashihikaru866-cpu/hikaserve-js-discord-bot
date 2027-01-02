@@ -5,6 +5,7 @@ import {
   Routes,
   SlashCommandBuilder,
   PermissionFlagsBits,
+  InteractionContextType,
 } from "discord.js";
 
 const commands = [
@@ -67,6 +68,12 @@ const commands = [
     .setName("setup-intro")
     .setDescription("Kirim panel Introduction di channel ini")
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
+    .setName("custom-profile")
+    .setDescription("Buka panel pengaturan profil HikaServe di server ini")
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .setContexts(InteractionContextType.Guild),
 ].map((command) => command.toJSON());
 
 const rest = new REST({ version: "10" }).setToken(process.env.DISCORD_TOKEN);

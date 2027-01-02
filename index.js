@@ -589,6 +589,438 @@ async function handleIntroModal(interaction) {
   }
 }
 
+// ===== Config Panel Custom Profile =====
+const PROFILE_COOLDOWN_MS = 10 * 60 * 1000; // 10 menit per server
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB biar aman di RAM Wispbyte
+const UPLOAD_TIMEOUT_MS = 60_000; // 60 detik batas kirim gambar
+const ALLOWED_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/gif"]);
+const FIELD_LABELS = {
+  nick: "nama",
+  bio: "bio",
+  avatar: "avatar",
+  banner: "banner",
+};
+
+const profileCooldowns = new Map(); // guildId -> timestamp update terakhir
+const activeUploadCollectors = new Set(); // guildId:userId yang lagi nunggu upload
+
+function cekCooldownProfil(guildId) {
+  const lastUsed = profileCooldowns.get(guildId) ?? 0;
+  if (Date.now() - lastUsed < PROFILE_COOLDOWN_MS) {
+    const readyUnix = Math.floor((lastUsed + PROFILE_COOLDOWN_MS) / 1000);
+    return `Tunggu cooldown dulu biar nggak kena rate limit Discord. Bisa dipakai lagi <t:${readyUnix}:R>.`;
+  }
+  return null;
+}
+
+function deteksiMimeGambar(attachment) {
+  const rawMime = attachment.contentType?.split(";")[0].trim().toLowerCase();
+  if (rawMime) {
+    return ALLOWED_MIME_TYPES.has(rawMime) ? rawMime : null;
+  }
+
+  const namaFile = (attachment.name || "").toLowerCase();
+  if (namaFile.endsWith(".png")) return "image/png";
+  if (namaFile.endsWith(".jpg") || namaFile.endsWith(".jpeg"))
+    return "image/jpeg";
+  if (namaFile.endsWith(".gif")) return "image/gif";
+
+  return null;
+}
+
+async function attachmentKeDataURI(attachment, label) {
+  const mime = deteksiMimeGambar(attachment);
+  if (!mime) {
+    throw new Error(`Format ${label} harus PNG, JPG, atau GIF.`);
+  }
+
+  if (attachment.size > MAX_IMAGE_BYTES) {
+    throw new Error(`Ukuran ${label} kegedean. Maksimal 8 MB ya.`);
+  }
+
+  const res = await fetch(attachment.url, {
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) {
+    throw new Error(
+      `Gagal ngunduh ${label} dari Discord (HTTP ${res.status}).`,
+    );
+  }
+
+  const buffer = Buffer.from(await res.arrayBuffer());
+  if (buffer.byteLength > MAX_IMAGE_BYTES) {
+    throw new Error(`Ukuran ${label} kegedean. Maksimal 8 MB ya.`);
+  }
+
+  return `data:${mime};base64,${buffer.toString("base64")}`;
+}
+
+async function buildCustomProfilePanel(guild) {
+  const botMember = guild.members.me ?? (await guild.members.fetchMe());
+  const lastUsed = profileCooldowns.get(guild.id) ?? 0;
+  const readyUnix = Math.floor((lastUsed + PROFILE_COOLDOWN_MS) / 1000);
+  const statusCooldown =
+    Date.now() - lastUsed < PROFILE_COOLDOWN_MS
+      ? `Tersedia <t:${readyUnix}:R>`
+      : "Siap dipakai";
+
+  const embed = new EmbedBuilder()
+    .setColor(0x2b2d31)
+    .setTitle("Panel Custom Profile HikaServe")
+    .setDescription(
+      "Pilih tombol di bawah buat ngubah tampilan HikaServe khusus di server ini. Perubahan nggak ngaruh ke server lain.",
+    )
+    .setThumbnail(botMember.displayAvatarURL({ size: 256 }))
+    .addFields(
+      {
+        name: "Nickname saat ini",
+        value: botMember.nickname || "Default (ngikut username bot)",
+        inline: true,
+      },
+      {
+        name: "Status cooldown",
+        value: statusCooldown,
+        inline: true,
+      },
+    )
+    .setFooter({ text: "Khusus Administrator • Cooldown 10 menit per server" });
+
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId("cp_edit_text")
+      .setLabel("Edit Nama & Bio")
+      .setStyle(ButtonStyle.Primary),
+    new ButtonBuilder()
+      .setCustomId("cp_edit_avatar")
+      .setLabel("Edit Avatar")
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId("cp_edit_banner")
+      .setLabel("Edit Banner")
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId("cp_reset")
+      .setLabel("Reset Default")
+      .setStyle(ButtonStyle.Danger),
+  );
+
+  return { embeds: [embed], components: [row] };
+}
+
+async function terapkanEditMe(guild, payloadInput, reason, isReset = false) {
+  const payload = { ...payloadInput };
+  const catatan = [];
+
+  if ("nick" in payload) {
+    const botMember = guild.members.me ?? (await guild.members.fetchMe());
+    if (!botMember.permissions.has(PermissionFlagsBits.ChangeNickname)) {
+      delete payload.nick;
+      catatan.push(
+        isReset
+          ? "Nickname nggak ikut di-reset karena HikaServe nggak punya izin **Change Nickname**."
+          : "Nickname dilewati karena HikaServe nggak punya izin **Change Nickname**.",
+      );
+    }
+  }
+
+  let bagianDiubah = Object.keys(payload).map((key) => FIELD_LABELS[key]);
+
+  if (bagianDiubah.length === 0) {
+    return catatan.join("\n") || "Nggak ada perubahan yang bisa diterapin.";
+  }
+
+  try {
+    await guild.members.editMe({ ...payload, reason });
+    profileCooldowns.set(guild.id, Date.now());
+  } catch (err) {
+    if (
+      err?.code === 50013 &&
+      "nick" in payload &&
+      Object.keys(payload).length > 1
+    ) {
+      try {
+        delete payload.nick;
+        await guild.members.editMe({ ...payload, reason });
+        profileCooldowns.set(guild.id, Date.now());
+        bagianDiubah = Object.keys(payload).map((key) => FIELD_LABELS[key]);
+        catatan.push(
+          isReset
+            ? "Nickname gagal di-reset karena izin ditolak Discord, tapi bagian lain tetap balik ke default."
+            : "Nickname gagal diubah karena izin ditolak Discord, tapi bagian lain tetap berhasil.",
+        );
+      } catch (retryErr) {
+        console.error("[custom-profile retry error]", retryErr);
+        return "Gagal nerapin perubahan profil. Cek ulang izin bot, format gambar, atau coba bentar lagi.";
+      }
+    } else {
+      console.error("[custom-profile error]", err);
+
+      if (err?.status === 429) {
+        profileCooldowns.set(guild.id, Date.now());
+        return "Discord lagi ngebatesin perubahan profil. Coba lagi beberapa menit nanti ya.";
+      }
+
+      if (err?.code === 50013) {
+        return "HikaServe nggak punya izin yang dibutuhin. Pastiin izin **Change Nickname** aktif.";
+      }
+
+      if (err?.code === 50035) {
+        return "Data ditolak Discord. Cek ulang format/ukuran gambar atau panjang teks bio.";
+      }
+
+      return "Gagal ngubah profil karena error internal. Cek log konsol Wispbyte buat detailnya.";
+    }
+  }
+
+  const kalimatUtama = isReset
+    ? `Berhasil nge-reset **${bagianDiubah.join(", ")}** HikaServe ke tampilan default.`
+    : `Berhasil ngubah **${bagianDiubah.join(", ")}** HikaServe di server ini.`;
+
+  const hasil = [kalimatUtama];
+  if (catatan.length > 0) {
+    hasil.push("", ...catatan.map((teks) => `> ${teks}`));
+  }
+
+  return hasil.join("\n");
+}
+
+async function handleCustomProfileButton(interaction) {
+  if (!interaction.inGuild() || !interaction.guild) {
+    return interaction.reply({
+      content: "Panel ini cuma bisa dipakai di dalam server.",
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+    return interaction.reply({
+      content: "Tombol ini khusus Administrator server ya.",
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  // Tombol batal reset nggak perlu kena cek cooldown
+  if (interaction.customId === "cp_reset_cancel") {
+    return interaction.update({
+      content: "Reset dibatalkan. Profil HikaServe tetap kayak sebelumnya.",
+      components: [],
+    });
+  }
+
+  const pesanCooldown = cekCooldownProfil(interaction.guildId);
+  if (pesanCooldown) {
+    return interaction.reply({
+      content: pesanCooldown,
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  // 1. Edit Nama & Bio (Modal)
+  if (interaction.customId === "cp_edit_text") {
+    const modal = new ModalBuilder()
+      .setCustomId("cp_modal_text")
+      .setTitle("Edit Nama & Bio HikaServe");
+
+    const nickInput = new TextInputBuilder()
+      .setCustomId("cp_input_nick")
+      .setLabel("Nickname Baru (kosongin = skip)")
+      .setStyle(TextInputStyle.Short)
+      .setMaxLength(32)
+      .setRequired(false)
+      .setPlaceholder("Kosongin kalau nggak mau diubah");
+
+    const bioInput = new TextInputBuilder()
+      .setCustomId("cp_input_bio")
+      .setLabel("Bio Baru (kosongin = skip)")
+      .setStyle(TextInputStyle.Paragraph)
+      .setMaxLength(190)
+      .setRequired(false)
+      .setPlaceholder("Tulis bio baru, maks 190 karakter");
+
+    modal.addComponents(
+      new ActionRowBuilder().addComponents(nickInput),
+      new ActionRowBuilder().addComponents(bioInput),
+    );
+
+    return interaction.showModal(modal);
+  }
+
+  // 2. Edit Avatar atau Banner (tunggu upload gambar di channel)
+  if (
+    interaction.customId === "cp_edit_avatar" ||
+    interaction.customId === "cp_edit_banner"
+  ) {
+    const field =
+      interaction.customId === "cp_edit_avatar" ? "avatar" : "banner";
+
+    if (
+      !interaction.channel ||
+      typeof interaction.channel.awaitMessages !== "function"
+    ) {
+      return interaction.reply({
+        content: "Channel ini nggak ngedukung upload gambar lewat pesan.",
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    const sessionKey = `${interaction.guildId}:${interaction.user.id}`;
+    if (activeUploadCollectors.has(sessionKey)) {
+      return interaction.reply({
+        content:
+          "Kamu lagi punya sesi upload aktif. Kirim gambarnya atau ketik `batal` dulu ya.",
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    activeUploadCollectors.add(sessionKey);
+
+    try {
+      await interaction.reply({
+        content: `Kirim gambar **${field}** (PNG, JPG, atau GIF, maks 8 MB) di channel ini dalam **60 detik**. Ketik \`batal\` kalau nggak jadi.`,
+        flags: MessageFlags.Ephemeral,
+      });
+
+      const filter = (msg) => {
+        if (msg.author.id !== interaction.user.id) return false;
+        if (msg.attachments.size > 0) return true;
+        return msg.content.trim().toLowerCase() === "batal";
+      };
+
+      const collected = await interaction.channel.awaitMessages({
+        filter,
+        max: 1,
+        time: UPLOAD_TIMEOUT_MS,
+      });
+
+      if (collected.size === 0) {
+        return interaction.editReply(
+          "Waktu habis, nggak ada gambar yang diterima.",
+        );
+      }
+
+      const msg = collected.first();
+      if (msg.attachments.size === 0) {
+        return interaction.editReply(`Perubahan **${field}** dibatalkan.`);
+      }
+
+      await interaction.editReply(`Lagi memproses gambar **${field}**...`);
+
+      const cooldownUlang = cekCooldownProfil(interaction.guildId);
+      if (cooldownUlang) {
+        return interaction.editReply(cooldownUlang);
+      }
+
+      const dataUri = await attachmentKeDataURI(msg.attachments.first(), field);
+      // Hapus pesan gambar biar channel nggak kotor (diam aja kalau izin Manage Messages mati)
+      msg.delete().catch(() => {});
+
+      const reason = `Custom ${field} diubah oleh ${interaction.user.tag} (${interaction.user.id})`;
+      const hasil = await terapkanEditMe(
+        interaction.guild,
+        { [field]: dataUri },
+        reason,
+        false,
+      );
+
+      return interaction.editReply(hasil);
+    } catch (err) {
+      return interaction.editReply(
+        err.message || `Gagal ngolah file ${field}.`,
+      );
+    } finally {
+      activeUploadCollectors.delete(sessionKey);
+    }
+  }
+
+  // 3. Minta konfirmasi Reset Default
+  if (interaction.customId === "cp_reset") {
+    const confirmRow = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId("cp_reset_confirm")
+        .setLabel("Ya, Reset Sekarang")
+        .setStyle(ButtonStyle.Danger),
+      new ButtonBuilder()
+        .setCustomId("cp_reset_cancel")
+        .setLabel("Batal")
+        .setStyle(ButtonStyle.Secondary),
+    );
+
+    return interaction.reply({
+      content:
+        "Yakin mau nge-reset **nama, bio, avatar, dan banner** HikaServe di server ini balik ke default?",
+      components: [confirmRow],
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  // 4. Eksekusi Reset Default
+  if (interaction.customId === "cp_reset_confirm") {
+    await interaction.update({
+      content: "Lagi nge-reset profil HikaServe...",
+      components: [],
+    });
+
+    const reason = `Custom profile di-reset oleh ${interaction.user.tag} (${interaction.user.id})`;
+    const hasil = await terapkanEditMe(
+      interaction.guild,
+      { nick: null, bio: null, avatar: null, banner: null },
+      reason,
+      true,
+    );
+
+    return interaction.editReply({
+      content: hasil,
+      components: [],
+    });
+  }
+}
+
+async function handleCustomProfileModal(interaction) {
+  if (!interaction.inGuild() || !interaction.guild) {
+    return interaction.reply({
+      content: "Form ini cuma bisa dikirim di dalam server.",
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+    return interaction.reply({
+      content: "Form ini khusus Administrator server ya.",
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  const pesanCooldown = cekCooldownProfil(interaction.guildId);
+  if (pesanCooldown) {
+    return interaction.reply({
+      content: pesanCooldown,
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  const nick = interaction.fields.getTextInputValue("cp_input_nick").trim();
+  const bio = interaction.fields.getTextInputValue("cp_input_bio").trim();
+
+  const payload = {};
+  if (nick.length > 0) payload.nick = nick;
+  if (bio.length > 0) payload.bio = bio;
+
+  if (Object.keys(payload).length === 0) {
+    return interaction.reply({
+      content:
+        "Isi minimal satu kolom (**Nickname** atau **Bio**) biar ada yang diubah.",
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  const reason = `Custom teks profil diubah oleh ${interaction.user.tag} (${interaction.user.id})`;
+  const hasil = await terapkanEditMe(interaction.guild, payload, reason, false);
+
+  return interaction.editReply(hasil);
+}
+
 // lady logs
 async function sendLadyAuditLog({ guild, targetMember, verifier }) {
   if (!LADY_CONFIG.LOG_CHANNEL_ID) return;
@@ -647,13 +1079,19 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (interaction.customId.startsWith("lady_")) {
       await handleLadyButton(interaction);
     }
+    if (interaction.customId.startsWith("cp_")) {
+      return handleCustomProfileButton(interaction);
+    }
     return;
   }
-
   if (interaction.isModalSubmit()) {
     if (interaction.customId === "intro_submit_modal") {
       return handleIntroModal(interaction);
     }
+    if (interaction.customId === "cp_modal_text") {
+      return handleCustomProfileModal(interaction);
+    }
+    return;
   }
 
   if (!interaction.isChatInputCommand()) return;
@@ -1122,6 +1560,28 @@ client.on(Events.InteractionCreate, async (interaction) => {
         content: "Perintah tidak dikenali.",
         ephemeral: true,
       });
+
+    case "custom-profile": {
+      if (!interaction.inGuild() || !interaction.guild) {
+        return interaction.reply({
+          content: "Command ini cuma bisa dipakai di dalam server.",
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+
+      if (
+        !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)
+      ) {
+        return interaction.reply({
+          content: "Command ini khusus Administrator server ya.",
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const panel = await buildCustomProfilePanel(interaction.guild);
+      return interaction.editReply(panel);
+    }
   } // tutup switch
 });
 
