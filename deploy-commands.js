@@ -62,6 +62,11 @@ const commands = [
     .setName("setup-lady")
     .setDescription("Kirim panel Lady Verification di channel ini")
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
+    .setName("setup-intro")
+    .setDescription("Kirim panel Introduction di channel ini")
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 ].map((command) => command.toJSON());
 
 const rest = new REST({ version: "10" }).setToken(process.env.DISCORD_TOKEN);

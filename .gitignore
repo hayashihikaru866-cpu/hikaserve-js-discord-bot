@@ -1,3 +1,4 @@
 node_modules/
 .env
 tracker-data.json
+intro-state.json

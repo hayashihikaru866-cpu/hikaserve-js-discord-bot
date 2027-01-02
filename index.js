@@ -13,7 +13,14 @@ import {
   ChannelType,
   PermissionFlagsBits,
   MessageFlags,
+  AttachmentBuilder,
+  LabelBuilder,
+  ModalBuilder,
+  TextDisplayBuilder,
+  TextInputBuilder,
+  TextInputStyle,
 } from "discord.js";
+import { generateNocturneIntroCard } from "./introCard.js";
 
 // izin dasar guild utk info server
 const client = new Client({
@@ -142,6 +149,60 @@ function formatDuration(totalSeconds) {
 }
 
 loadData();
+
+const INTRO_STATE_PATH = new URL("./intro-state.json", import.meta.url);
+
+function loadIntroState() {
+  try {
+    if (!fs.existsSync(INTRO_STATE_PATH)) {
+      return { channelId: null, messageId: null };
+    }
+    return JSON.parse(fs.readFileSync(INTRO_STATE_PATH, "utf8"));
+  } catch {
+    return { channelId: null, messageId: null };
+  }
+}
+
+function saveIntroState(state) {
+  try {
+    fs.writeFileSync(INTRO_STATE_PATH, JSON.stringify(state, null, 2));
+  } catch (err) {
+    console.error("[IntroState Save Error]", err);
+  }
+}
+
+let introState = loadIntroState();
+
+function buildIntroButtonRow() {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId("intro_open_modal")
+      .setLabel("✦ Introduce Yourself")
+      .setStyle(ButtonStyle.Secondary),
+  );
+}
+
+// Hapus tombol dari pesan sebelumnya tanpa menghapus isi kartunya
+async function moveIntroButtonTo(channel, newMessageId) {
+  const prevChannelId = introState.channelId;
+  const prevMessageId = introState.messageId;
+
+  introState = { channelId: channel.id, messageId: newMessageId };
+  saveIntroState(introState);
+
+  if (
+    prevMessageId &&
+    prevMessageId !== newMessageId &&
+    prevChannelId === channel.id
+  ) {
+    try {
+      const prevMsg = await channel.messages.fetch(prevMessageId);
+      await prevMsg.edit({ components: [] });
+    } catch {
+      // Aman diabaikan kalau pesan lama sudah dihapus manual
+    }
+  }
+}
 
 // invite tracker
 async function cacheInvites(guild) {
@@ -404,6 +465,130 @@ async function handleLadyButton(interaction) {
   }
 }
 
+async function handleIntroButton(interaction) {
+  // PENTING: Jangan deferReply() sebelum showModal()!
+  const modal = new ModalBuilder()
+    .setCustomId("intro_submit_modal")
+    .setTitle("Introduce Yourself"); // Maks 45 karakter
+
+  // 1 komponen TextDisplay + 4 LabelBuilder = 5 komponen (pas batas Discord Modal)
+  const introHeader = new TextDisplayBuilder().setContent(
+    "New here? Tell us a little about yourself.\n" +
+      "-# *Share as much or as little as you're comfortable with. Welcome to Nocturne. ✦*",
+  );
+
+  // Catatan: Saat dibungkus LabelBuilder, jangan pakai .setLabel() di TextInputBuilder
+  const nameLabel = new LabelBuilder()
+    .setLabel("Name / Nickname")
+    .setDescription("How should we call you?")
+    .setTextInputComponent(
+      new TextInputBuilder()
+        .setCustomId("intro_name")
+        .setStyle(TextInputStyle.Short)
+        .setPlaceholder("e.g. Hikaru / Kagetsu")
+        .setMaxLength(32)
+        .setRequired(true),
+    );
+
+  const ageLabel = new LabelBuilder()
+    .setLabel("Age (Optional)")
+    .setTextInputComponent(
+      new TextInputBuilder()
+        .setCustomId("intro_age")
+        .setStyle(TextInputStyle.Short)
+        .setPlaceholder("e.g. 20 (leave blank to hide)")
+        .setMaxLength(16)
+        .setRequired(false),
+    );
+
+  const locationLabel = new LabelBuilder()
+    .setLabel("Where are you from? (Optional)")
+    .setTextInputComponent(
+      new TextInputBuilder()
+        .setCustomId("intro_location")
+        .setStyle(TextInputStyle.Short)
+        .setPlaceholder("e.g. Semarang, ID (leave blank to hide)")
+        .setMaxLength(32)
+        .setRequired(false),
+    );
+
+  const aboutLabel = new LabelBuilder()
+    .setLabel("Something about you")
+    .setDescription("Hobbies, favorite games, anime, or a short vibe check.")
+    .setTextInputComponent(
+      new TextInputBuilder()
+        .setCustomId("intro_about")
+        .setStyle(TextInputStyle.Paragraph)
+        .setPlaceholder("Write a little about yourself...")
+        .setMaxLength(260)
+        .setRequired(true),
+    );
+
+  modal.addTextDisplayComponents(introHeader);
+  modal.addLabelComponents(nameLabel, ageLabel, locationLabel, aboutLabel);
+
+  await interaction.showModal(modal);
+}
+
+// handle intro modal
+async function handleIntroModal(interaction) {
+  // Wajib defer di awal karena proses fetch avatar + render PNG bisa > 3 detik
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  try {
+    const name = interaction.fields.getTextInputValue("intro_name").trim();
+    const age = interaction.fields.getTextInputValue("intro_age").trim();
+    const location = interaction.fields
+      .getTextInputValue("intro_location")
+      .trim();
+    const about = interaction.fields.getTextInputValue("intro_about").trim();
+
+    const outputChannelId = process.env.INTRO_CHANNEL_ID;
+    const outputChannel =
+      await interaction.client.channels.fetch(outputChannelId);
+
+    if (!outputChannel || !outputChannel.isTextBased()) {
+      return interaction.editReply({
+        content:
+          "Channel tujuan intro card tidak ditemukan atau bukan text channel.",
+      });
+    }
+
+    const avatarUrl = interaction.user.displayAvatarURL({
+      extension: "png",
+      size: 256,
+    });
+
+    const cardBuffer = await generateNocturneIntroCard({
+      name,
+      username: interaction.user.username,
+      avatarUrl,
+      age,
+      location,
+      about,
+    });
+
+    const attachment = new AttachmentBuilder(cardBuffer, {
+      name: `nocturne-intro-${interaction.user.id}.png`,
+    });
+
+    await outputChannel.send({
+      content: `> *Welcome to Nocturne, ${interaction.user}. ✦*`,
+      files: [attachment],
+    });
+
+    await interaction.editReply({
+      content: `Kartu pengenal kamu sudah dikirim ke <#${outputChannelId}>. ✦`,
+    });
+  } catch (err) {
+    console.error("[IntroModal Error]", err);
+    await interaction.editReply({
+      content:
+        "Gagal membuat kartu intro. Coba lagi sebentar atau hubungi staff.",
+    });
+  }
+}
+
 // lady logs
 async function sendLadyAuditLog({ guild, targetMember, verifier }) {
   if (!LADY_CONFIG.LOG_CHANNEL_ID) return;
@@ -456,10 +641,19 @@ async function sendLadyAuditLog({ guild, targetMember, verifier }) {
 // interaction create
 client.on(Events.InteractionCreate, async (interaction) => {
   if (interaction.isButton()) {
+    if (interaction.customId === "intro_open_modal") {
+      return handleIntroButton(interaction);
+    }
     if (interaction.customId.startsWith("lady_")) {
       await handleLadyButton(interaction);
     }
     return;
+  }
+
+  if (interaction.isModalSubmit()) {
+    if (interaction.customId === "intro_submit_modal") {
+      return handleIntroModal(interaction);
+    }
   }
 
   if (!interaction.isChatInputCommand()) return;
@@ -870,6 +1064,57 @@ client.on(Events.InteractionCreate, async (interaction) => {
         content: "Panel Lady Verification berhasil dikirim.",
         flags: MessageFlags.Ephemeral,
       });
+    }
+
+    case "setup-intro": {
+      try {
+        const targetChannelId =
+          process.env.INTRO_CHANNEL_ID || interaction.channelId;
+        const targetChannel =
+          await interaction.client.channels.fetch(targetChannelId);
+
+        if (!targetChannel || !targetChannel.isTextBased()) {
+          await interaction.reply({
+            content: "Channel intro tidak ditemukan atau bukan text channel.",
+            flags: MessageFlags.Ephemeral,
+          });
+          break;
+        }
+
+        const embed = new EmbedBuilder()
+          .setColor(0x141824)
+          .setTitle("✦ Introduce Yourself")
+          .setDescription(
+            "New here? Tell us a little about yourself.\n\n" +
+              "> *Share as much or as little as you're comfortable with.*\n" +
+              "> *Welcome to Nocturne. ✦*",
+          );
+
+        const panelMessage = await targetChannel.send({
+          embeds: [embed],
+          components: [buildIntroButtonRow()],
+        });
+
+        // Simpan sebagai pemegang tombol aktif pertama (dan lepas tombol lama jika /setup-intro diulang)
+        await moveIntroButtonTo(targetChannel, panelMessage.id);
+
+        await interaction.reply({
+          content: `Panel introduction berhasil dikirim ke <#${targetChannel.id}>.`,
+          flags: MessageFlags.Ephemeral,
+        });
+      } catch (err) {
+        console.error("Panel gagal dikirim:", err);
+        if (!interaction.replied && !interaction.deferred) {
+          await interaction
+            .reply({
+              content:
+                "Gagal mengirim panel introduction. Cek console untuk detailnya.",
+              flags: MessageFlags.Ephemeral,
+            })
+            .catch(() => {});
+        }
+      }
+      break;
     }
 
     default:
